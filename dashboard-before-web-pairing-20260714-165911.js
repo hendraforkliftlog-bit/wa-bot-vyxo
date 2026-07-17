@@ -1,0 +1,933 @@
+const express = require("express");
+const fs = require("fs");
+const path = require("path");
+const { exec } = require("child_process");
+const crypto = require("crypto");
+
+const app = express();
+const PORT = process.env.DASHBOARD_PORT || 3000;
+const DIR = __dirname;
+
+const ADMIN_USER = process.env.DASHBOARD_USER || "vyxo";
+const ADMIN_PASS = process.env.DASHBOARD_PASS || "vyxo123";
+
+app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
+
+const sessions = new Map();
+
+function readJSON(file, fallback) {
+  try {
+    const full = path.join(DIR, file);
+    if (!fs.existsSync(full)) return fallback;
+    return JSON.parse(fs.readFileSync(full, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJSON(file, data) {
+  fs.writeFileSync(
+    path.join(DIR, file),
+    JSON.stringify(data, null, 2)
+  );
+}
+
+function parseCookies(req) {
+  const raw = req.headers.cookie || "";
+  return Object.fromEntries(
+    raw.split(";")
+      .map(x => x.trim())
+      .filter(Boolean)
+      .map(x => {
+        const i = x.indexOf("=");
+        return [
+          decodeURIComponent(x.slice(0, i)),
+          decodeURIComponent(x.slice(i + 1))
+        ];
+      })
+  );
+}
+
+function isLoggedIn(req) {
+  const token = parseCookies(req).vyxo_session;
+  return Boolean(token && sessions.has(token));
+}
+
+function requireAuth(req, res, next) {
+  if (!isLoggedIn(req)) {
+    return res.status(401).json({
+      ok: false,
+      message: "Login diperlukan."
+    });
+  }
+  next();
+}
+
+function activateLicense(number, days) {
+  const licenses = readJSON("licenses.json", {});
+
+  const current = licenses[number]?.expiresAt
+    ? new Date(licenses[number].expiresAt)
+    : new Date();
+
+  const base =
+    current.getTime() > Date.now()
+      ? current
+      : new Date();
+
+  base.setDate(base.getDate() + Number(days));
+
+  licenses[number] = {
+    expiresAt: base.toISOString(),
+    addedAt: new Date().toISOString()
+  };
+
+  writeJSON("licenses.json", licenses);
+  return base;
+}
+
+function getData() {
+  const orders = readJSON("orders.json", {});
+  const licenses = readJSON("licenses.json", {});
+  const blacklist = readJSON("blacklist.json", []);
+  const state = readJSON("bot-state.json", {
+    whatsapp: "disconnected",
+    groups: 0,
+    jpmRunning: false,
+    swgcRunning: false
+  });
+
+  const orderList = Object.entries(orders)
+    .map(([id, order]) => ({ id, ...order }))
+    .sort((a, b) =>
+      new Date(b.createdAt || 0) -
+      new Date(a.createdAt || 0)
+    );
+
+  const licenseList = Object.entries(licenses)
+    .map(([number, item]) => ({
+      number,
+      ...item
+    }))
+    .sort((a, b) =>
+      new Date(b.expiresAt || 0) -
+      new Date(a.expiresAt || 0)
+    );
+
+  return {
+    whatsapp: state.whatsapp || "disconnected",
+    groups: Number(state.groups || 0),
+    jpmRunning: Boolean(state.jpmRunning),
+    swgcRunning: Boolean(state.swgcRunning),
+
+    licenses: licenseList.length,
+    pending: orderList.filter(
+      o => o.status === "pending"
+    ).length,
+    approved: orderList.filter(
+      o => o.status === "approved"
+    ).length,
+    rejected: orderList.filter(
+      o => o.status === "rejected"
+    ).length,
+
+    blacklist: Array.isArray(blacklist)
+      ? blacklist.length
+      : 0,
+
+    orders: orderList.slice(0, 50),
+    licenseList
+  };
+}
+
+app.get("/api/me", (req, res) => {
+  res.json({ loggedIn: isLoggedIn(req) });
+});
+
+app.post("/api/login", (req, res) => {
+  const { username, password } = req.body || {};
+
+  if (
+    username !== ADMIN_USER ||
+    password !== ADMIN_PASS
+  ) {
+    return res.status(401).json({
+      ok: false,
+      message: "Username atau password salah."
+    });
+  }
+
+  const token = crypto.randomBytes(32).toString("hex");
+
+  sessions.set(token, {
+    createdAt: Date.now()
+  });
+
+  res.setHeader(
+    "Set-Cookie",
+    `vyxo_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`
+  );
+
+  res.json({
+    ok: true,
+    message: "Login berhasil."
+  });
+});
+
+app.post("/api/logout", requireAuth, (req, res) => {
+  const token = parseCookies(req).vyxo_session;
+
+  if (token) sessions.delete(token);
+
+  res.setHeader(
+    "Set-Cookie",
+    "vyxo_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+  );
+
+  res.json({ ok: true });
+});
+
+app.get("/api/status", requireAuth, (req, res) => {
+  res.json(getData());
+});
+
+app.post("/api/order/:id/approve", requireAuth, (req, res) => {
+  const orderId = String(req.params.id || "").toUpperCase();
+  const orders = readJSON("orders.json", {});
+  const order = orders[orderId];
+
+  if (!order || order.status !== "pending") {
+    return res.status(400).json({
+      ok: false,
+      message: "Pesanan pending tidak ditemukan."
+    });
+  }
+
+  const expiresAt = activateLicense(
+    order.number,
+    order.days
+  );
+
+  order.status = "approved";
+  order.approvedAt = new Date().toISOString();
+  order.approvedFrom = "dashboard";
+
+  orders[orderId] = order;
+  writeJSON("orders.json", orders);
+
+  res.json({
+    ok: true,
+    message:
+      `${orderId} berhasil di-ACC. Lisensi aktif sampai ` +
+      expiresAt.toLocaleString("id-ID", {
+        timeZone: "Asia/Jakarta"
+      })
+  });
+});
+
+app.post("/api/order/:id/reject", requireAuth, (req, res) => {
+  const orderId = String(req.params.id || "").toUpperCase();
+  const orders = readJSON("orders.json", {});
+  const order = orders[orderId];
+
+  if (!order || order.status !== "pending") {
+    return res.status(400).json({
+      ok: false,
+      message: "Pesanan pending tidak ditemukan."
+    });
+  }
+
+  order.status = "rejected";
+  order.rejectedAt = new Date().toISOString();
+  order.rejectedFrom = "dashboard";
+
+  orders[orderId] = order;
+  writeJSON("orders.json", orders);
+
+  res.json({
+    ok: true,
+    message: `${orderId} berhasil ditolak.`
+  });
+});
+
+app.post("/api/order/:id/delete", requireAuth, (req, res) => {
+  const orderId = String(req.params.id || "").toUpperCase();
+  const orders = readJSON("orders.json", {});
+  const order = orders[orderId];
+
+  if (!order) {
+    return res.status(404).json({
+      ok: false,
+      message: "Order tidak ditemukan."
+    });
+  }
+
+  if (order.status !== "pending") {
+    return res.status(400).json({
+      ok: false,
+      message: "Hanya order pending yang boleh dihapus."
+    });
+  }
+
+  delete orders[orderId];
+  writeJSON("orders.json", orders);
+
+  res.json({
+    ok: true,
+    message: `${orderId} berhasil dihapus.`
+  });
+});
+
+app.post("/api/stop-jpm", requireAuth, (req, res) => {
+  const control = readJSON("bot-control.json", {});
+  control.stopJpm = true;
+  writeJSON("bot-control.json", control);
+
+  res.json({
+    ok: true,
+    message: "Perintah STOP JPM dikirim."
+  });
+});
+
+app.post("/api/stop-swgc", requireAuth, (req, res) => {
+  const control = readJSON("bot-control.json", {});
+  control.stopSwgc = true;
+  writeJSON("bot-control.json", control);
+
+  res.json({
+    ok: true,
+    message: "Perintah STOP SWGC dikirim."
+  });
+});
+
+app.post("/api/restart-bot", requireAuth, (req, res) => {
+  exec("pm2 restart vyxo-bot", (error) => {
+    if (error) {
+      return res.status(500).json({
+        ok: false,
+        message: "Gagal restart bot."
+      });
+    }
+
+    res.json({
+      ok: true,
+      message: "Bot berhasil direstart."
+    });
+  });
+});
+
+app.get("/api/logs", requireAuth, (req, res) => {
+  exec(
+    "pm2 logs vyxo-bot --lines 40 --nostream",
+    {
+      maxBuffer: 1024 * 1024,
+      timeout: 5000
+    },
+    (error, stdout, stderr) => {
+      res.json({
+        ok: !error,
+        logs: stdout || stderr || "Belum ada log."
+      });
+    }
+  );
+});
+
+app.get("/", (req, res) => {
+  res.send(`<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VYXO Admin</title>
+
+<style>
+*{box-sizing:border-box}
+
+body{
+  margin:0;
+  min-height:100vh;
+  font-family:Arial,sans-serif;
+  color:#fff;
+  background:
+    radial-gradient(circle at top right,#392080 0,transparent 30%),
+    radial-gradient(circle at bottom left,#101c4a 0,transparent 35%),
+    #060912;
+}
+
+.hidden{display:none!important}
+
+.container{
+  width:min(1100px,100%);
+  margin:auto;
+  padding:18px;
+}
+
+.login-wrap{
+  min-height:100vh;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  padding:20px;
+}
+
+.login-box{
+  width:100%;
+  max-width:390px;
+  padding:28px;
+  background:rgba(17,24,39,.95);
+  border:1px solid #2d3748;
+  border-radius:22px;
+  box-shadow:0 20px 70px rgba(0,0,0,.45);
+}
+
+.logo{
+  font-size:32px;
+  font-weight:900;
+  color:#a78bfa;
+}
+
+.muted{color:#94a3b8}
+
+input{
+  width:100%;
+  margin-top:12px;
+  padding:14px;
+  border:1px solid #374151;
+  border-radius:11px;
+  color:#fff;
+  background:#090e19;
+  outline:none;
+}
+
+button{
+  border:0;
+  padding:11px 15px;
+  border-radius:10px;
+  color:#fff;
+  background:#7c3aed;
+  font-weight:700;
+  cursor:pointer;
+}
+
+button:disabled{
+  opacity:.45;
+  cursor:not-allowed;
+}
+
+.login-button{
+  width:100%;
+  margin-top:15px;
+  padding:14px;
+}
+
+.header{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:15px;
+  margin-bottom:20px;
+}
+
+.status{
+  padding:9px 13px;
+  border-radius:999px;
+  font-size:12px;
+  font-weight:bold;
+}
+
+.online{
+  color:#4ade80;
+  background:#052e16;
+  border:1px solid #166534;
+}
+
+.offline{
+  color:#f87171;
+  background:#450a0a;
+  border:1px solid #991b1b;
+}
+
+.grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+  gap:12px;
+}
+
+.card,.panel{
+  background:rgba(17,24,39,.93);
+  border:1px solid #283244;
+  border-radius:17px;
+  padding:18px;
+}
+
+.card small{color:#94a3b8}
+
+.card h2{
+  margin:8px 0 0;
+  font-size:30px;
+}
+
+.panel{margin-top:16px}
+
+.controls{
+  display:flex;
+  flex-wrap:wrap;
+  gap:9px;
+}
+
+.danger{background:#dc2626}
+.warning{background:#d97706}
+.green{background:#16a34a}
+.gray{background:#374151}
+
+.tabs{
+  display:flex;
+  gap:8px;
+  overflow-x:auto;
+  margin:18px 0 0;
+}
+
+.tab{
+  white-space:nowrap;
+  background:#1f2937;
+}
+
+.tab.active{background:#7c3aed}
+
+.order,.license{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:12px;
+  padding:14px 0;
+  border-bottom:1px solid #283244;
+}
+
+.order:last-child,.license:last-child{
+  border-bottom:0;
+}
+
+.order small,.license small{
+  display:block;
+  color:#94a3b8;
+  margin-top:5px;
+}
+
+.actions{
+  display:flex;
+  gap:6px;
+  flex-wrap:wrap;
+  justify-content:flex-end;
+}
+
+.actions button{
+  padding:7px 9px;
+  font-size:11px;
+}
+
+.badge{
+  display:inline-block;
+  padding:5px 8px;
+  border-radius:8px;
+  font-size:10px;
+  font-weight:bold;
+}
+
+.pending{
+  color:#fbbf24;
+  background:#422006;
+}
+
+.approved{
+  color:#4ade80;
+  background:#052e16;
+}
+
+.rejected{
+  color:#f87171;
+  background:#450a0a;
+}
+
+pre{
+  overflow:auto;
+  max-height:420px;
+  padding:15px;
+  border-radius:12px;
+  color:#86efac;
+  background:#030712;
+  white-space:pre-wrap;
+  word-break:break-word;
+  font-size:11px;
+}
+
+.message{
+  margin-top:12px;
+  color:#fbbf24;
+  font-size:13px;
+}
+
+@media(max-width:600px){
+  .header{align-items:flex-start}
+  .order,.license{align-items:flex-start}
+  .actions{max-width:120px}
+}
+</style>
+</head>
+
+<body>
+
+<div id="loginPage" class="login-wrap">
+  <div class="login-box">
+    <div class="logo">VYXO</div>
+    <p class="muted">Admin Control Panel</p>
+
+    <input id="username" placeholder="Username">
+    <input id="password" type="password" placeholder="Password">
+
+    <button class="login-button" onclick="login()">
+      MASUK DASHBOARD
+    </button>
+
+    <div id="loginMessage" class="message"></div>
+  </div>
+</div>
+
+<div id="dashboardPage" class="container hidden">
+
+  <div class="header">
+    <div>
+      <div class="logo">VYXO</div>
+      <div class="muted">Admin Control Panel</div>
+    </div>
+
+    <div id="waStatus" class="status offline">
+      ● LOADING
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <small>👥 Grup</small>
+      <h2 id="groups">0</h2>
+    </div>
+
+    <div class="card">
+      <small>🔑 Lisensi</small>
+      <h2 id="licenses">0</h2>
+    </div>
+
+    <div class="card">
+      <small>⏳ Pending</small>
+      <h2 id="pending">0</h2>
+    </div>
+
+    <div class="card">
+      <small>✅ Approved</small>
+      <h2 id="approved">0</h2>
+    </div>
+
+    <div class="card">
+      <small>❌ Rejected</small>
+      <h2 id="rejected">0</h2>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>🎛️ Kontrol Bot</h3>
+
+    <div class="controls">
+      <button id="stopJpm" class="danger"
+        onclick="action('/api/stop-jpm')">
+        🛑 STOP JPM
+      </button>
+
+      <button id="stopSwgc" class="danger"
+        onclick="action('/api/stop-swgc')">
+        🛑 STOP SWGC
+      </button>
+
+      <button class="warning"
+        onclick="restartBot()">
+        🔄 RESTART BOT
+      </button>
+
+      <button class="gray"
+        onclick="logout()">
+        🚪 LOGOUT
+      </button>
+    </div>
+
+    <p class="muted">
+      JPM: <b id="jpmState">OFF</b> •
+      SWGC: <b id="swgcState">OFF</b>
+    </p>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active"
+      onclick="showTab('orders',this)">
+      📦 Pesanan
+    </button>
+
+    <button class="tab"
+      onclick="showTab('licenseTab',this)">
+      🔑 Lisensi
+    </button>
+
+    <button class="tab"
+      onclick="showTab('logsTab',this);loadLogs()">
+      📟 Logs
+    </button>
+  </div>
+
+  <div id="orders" class="panel"></div>
+
+  <div id="licenseTab" class="panel hidden"></div>
+
+  <div id="logsTab" class="panel hidden">
+    <div class="controls">
+      <button onclick="loadLogs()">🔄 Refresh Log</button>
+    </div>
+    <pre id="logs">Tekan Refresh Log...</pre>
+  </div>
+
+</div>
+
+<script>
+let latestData = null;
+
+function esc(v) {
+  return String(v ?? "")
+    .replaceAll("&","&amp;")
+    .replaceAll("<","&lt;")
+    .replaceAll(">","&gt;")
+    .replaceAll('"',"&quot;");
+}
+
+async function login() {
+  const r = await fetch("/api/login", {
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      username:username.value,
+      password:password.value
+    })
+  });
+
+  const d = await r.json();
+
+  if (!r.ok) {
+    loginMessage.textContent = d.message || "Login gagal.";
+    return;
+  }
+
+  loginPage.classList.add("hidden");
+  dashboardPage.classList.remove("hidden");
+  refresh();
+}
+
+async function logout() {
+  await fetch("/api/logout", {method:"POST"});
+  location.reload();
+}
+
+async function checkLogin() {
+  const r = await fetch("/api/me");
+  const d = await r.json();
+
+  if (d.loggedIn) {
+    loginPage.classList.add("hidden");
+    dashboardPage.classList.remove("hidden");
+    refresh();
+  }
+}
+
+async function action(url) {
+  const r = await fetch(url, {method:"POST"});
+  const d = await r.json();
+  alert(d.message || "Selesai.");
+  refresh();
+}
+
+async function orderAction(id,type) {
+  const labels = {
+    approve:"ACC",
+    reject:"TOLAK",
+    delete:"HAPUS"
+  };
+
+  if (!confirm(labels[type] + " order " + id + "?")) return;
+
+  const r = await fetch(
+    "/api/order/" + encodeURIComponent(id) + "/" + type,
+    {method:"POST"}
+  );
+
+  const d = await r.json();
+  alert(d.message || "Selesai.");
+  refresh();
+}
+
+async function restartBot() {
+  if (!confirm("Restart proses vyxo-bot sekarang?")) return;
+  await action("/api/restart-bot");
+}
+
+async function loadLogs() {
+  logs.textContent = "Memuat log...";
+
+  const r = await fetch("/api/logs");
+  const d = await r.json();
+
+  logs.textContent = d.logs || "Tidak ada log.";
+}
+
+function showTab(id,button) {
+  ["orders","licenseTab","logsTab"].forEach(x => {
+    document.getElementById(x).classList.add("hidden");
+  });
+
+  document.getElementById(id).classList.remove("hidden");
+
+  document.querySelectorAll(".tab").forEach(x => {
+    x.classList.remove("active");
+  });
+
+  button.classList.add("active");
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/api/status?t=" + Date.now());
+
+    if (r.status === 401) {
+      location.reload();
+      return;
+    }
+
+    const d = await r.json();
+    latestData = d;
+
+    const connected = d.whatsapp === "connected";
+
+    waStatus.className =
+      "status " + (connected ? "online" : "offline");
+
+    waStatus.textContent =
+      connected ? "● WA CONNECTED" : "● WA DISCONNECTED";
+
+    groups.textContent = d.groups;
+    licenses.textContent = d.licenses;
+    pending.textContent = d.pending;
+    approved.textContent = d.approved;
+    rejected.textContent = d.rejected;
+
+    jpmState.textContent =
+      d.jpmRunning ? "RUNNING" : "OFF";
+
+    swgcState.textContent =
+      d.swgcRunning ? "RUNNING" : "OFF";
+
+    stopJpm.disabled = !d.jpmRunning;
+    stopSwgc.disabled = !d.swgcRunning;
+
+    orders.innerHTML =
+      "<h3>📦 Pesanan Terbaru</h3>" +
+      (
+        d.orders.length
+          ? d.orders.map(o => {
+              const state =
+                ["pending","approved","rejected"].includes(o.status)
+                  ? o.status
+                  : "pending";
+
+              let buttons = "";
+
+              if (state === "pending") {
+                buttons = \`
+                  <button class="green"
+                    onclick="orderAction('\${esc(o.id)}','approve')">
+                    ACC
+                  </button>
+
+                  <button class="warning"
+                    onclick="orderAction('\${esc(o.id)}','reject')">
+                    TOLAK
+                  </button>
+
+                  <button class="danger"
+                    onclick="orderAction('\${esc(o.id)}','delete')">
+                    HAPUS
+                  </button>
+                \`;
+              }
+
+              return \`
+                <div class="order">
+                  <div>
+                    <b>\${esc(o.id)}</b>
+                    <small>
+                      +\${esc(o.number || "-")} •
+                      \${esc(o.days || "-")} hari •
+                      Rp\${Number(o.price || 0).toLocaleString("id-ID")}
+                    </small>
+                    <small>
+                      <span class="badge \${state}">
+                        \${state.toUpperCase()}
+                      </span>
+                    </small>
+                  </div>
+
+                  <div class="actions">
+                    \${buttons}
+                  </div>
+                </div>
+              \`;
+            }).join("")
+          : '<p class="muted">Belum ada pesanan.</p>'
+      );
+
+    licenseTab.innerHTML =
+      "<h3>🔑 Lisensi</h3>" +
+      (
+        d.licenseList.length
+          ? d.licenseList.map(l => \`
+              <div class="license">
+                <div>
+                  <b>+\${esc(l.number)}</b>
+                  <small>
+                    Berakhir:
+                    \${new Date(l.expiresAt).toLocaleString(
+                      "id-ID",
+                      {timeZone:"Asia/Jakarta"}
+                    )}
+                  </small>
+                </div>
+              </div>
+            \`).join("")
+          : '<p class="muted">Belum ada lisensi.</p>'
+      );
+
+  } catch (err) {
+    waStatus.className = "status offline";
+    waStatus.textContent = "● DASHBOARD ERROR";
+  }
+}
+
+checkLogin();
+setInterval(() => {
+  if (!dashboardPage.classList.contains("hidden")) {
+    refresh();
+  }
+}, 5000);
+</script>
+
+</body>
+</html>`);
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log("🔥 VYXO Admin Dashboard aktif di port " + PORT);
+  console.log("👤 User:", ADMIN_USER);
+});

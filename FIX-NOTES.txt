@@ -1,0 +1,7 @@
+VYXO V3 FIXED
+- creds.update dipasang sebelum requestPairingCode.
+- handler connection.update diganti agar 515 reconnect otomatis.
+- status code/error koneksi ditampilkan.
+- process.exit(1) pada disconnect dihilangkan dari handler koneksi.
+- paket !buy 1 = Rp3.000 dipastikan tersedia.
+- Fitur lain dari source dipertahankan.

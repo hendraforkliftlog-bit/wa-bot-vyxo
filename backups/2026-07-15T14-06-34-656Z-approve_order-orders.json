@@ -1,0 +1,76 @@
+{
+  "VYXO-1GXKEY": {
+    "number": "228806463893602",
+    "days": 1,
+    "price": 3000,
+    "status": "approved",
+    "createdAt": "2026-07-13T21:42:15.611Z",
+    "approvedAt": "2026-07-13T21:43:40.459Z"
+  },
+  "VYXO-4A7OUZ": {
+    "number": "228806463893602",
+    "days": 1,
+    "price": 3000,
+    "status": "approved",
+    "createdAt": "2026-07-14T07:57:33.161Z",
+    "approvedAt": "2026-07-14T08:51:03.436Z"
+  },
+  "VYXO-84551V": {
+    "number": "228806463893602",
+    "buyerJid": "228806463893602@lid",
+    "days": 30,
+    "price": 25000,
+    "status": "approved",
+    "createdAt": "2026-07-14T08:51:55.362Z",
+    "approvedAt": "2026-07-14T08:56:47.612Z"
+  },
+  "VYXO-2QLUR8": {
+    "number": "228806463893602",
+    "buyerJid": "228806463893602@lid",
+    "days": 7,
+    "price": 10000,
+    "status": "approved",
+    "createdAt": "2026-07-14T08:57:27.766Z",
+    "approvedAt": "2026-07-14T08:58:43.989Z"
+  },
+  "VYXO-KAPQPJ": {
+    "type": "jasher",
+    "number": "72181673414879",
+    "buyerJid": "72181673414879@lid",
+    "credits": 1,
+    "price": 3000,
+    "status": "approved",
+    "createdAt": "2026-07-15T13:25:05.554Z",
+    "approvedAt": "2026-07-15T13:27:17.612Z"
+  },
+  "VYXO-U2VLYX": {
+    "type": "jasher",
+    "number": "72181673414879",
+    "buyerJid": "72181673414879@lid",
+    "credits": 1,
+    "price": 3000,
+    "status": "approved",
+    "createdAt": "2026-07-15T13:33:40.025Z",
+    "approvedAt": "2026-07-15T13:34:00.383Z",
+    "approvedFrom": "dashboard"
+  },
+  "VYXO-L8SMLS": {
+    "type": "jasher",
+    "number": "3380843954242",
+    "buyerJid": "3380843954242@lid",
+    "credits": 1,
+    "price": 3000,
+    "status": "rejected",
+    "createdAt": "2026-07-15T13:47:42.103Z",
+    "rejectedAt": "2026-07-15T14:05:28.912Z"
+  },
+  "VYXO-J40SSJ": {
+    "type": "jasher",
+    "number": "280461431590975",
+    "buyerJid": "280461431590975@lid",
+    "credits": 2,
+    "price": 5000,
+    "status": "pending",
+    "createdAt": "2026-07-15T14:05:17.562Z"
+  }
+}

@@ -1,0 +1,1135 @@
+const { UploadMedia } = require("./uploader");
+const crypto = require("crypto");
+const {
+  generateWAMessageContent,
+  downloadMediaMessage,
+  generateWAMessageFromContent,
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion
+} = require("@whiskeysockets/baileys");
+
+const pino = require("pino");
+const readline = require("readline");
+const fs = require("fs");
+
+const OWNER = process.env.OWNER_NUMBER || "6283850919173";
+const PREFIX = "!";
+const BOT_NAME = "BOT VYXO";
+const DEVELOPER = "VYXO";
+
+const BLACKLIST_FILE = "./blacklist.json";
+const ALLOWLIST_FILE = "./allowlist.json";
+
+function loadAllowlist() {
+  try {
+    if (!fs.existsSync(ALLOWLIST_FILE)) {
+      fs.writeFileSync(ALLOWLIST_FILE, "[]");
+      return [];
+    }
+    const data = JSON.parse(fs.readFileSync(ALLOWLIST_FILE, "utf8"));
+    return Array.isArray(data) ? data.map(String) : [];
+  } catch (error) {
+    console.error("ALLOWLIST ERROR:", error);
+    return [];
+  }
+}
+
+function saveAllowlist(list) {
+  fs.writeFileSync(ALLOWLIST_FILE, JSON.stringify([...new Set(list.map(String))], null, 2));
+}
+
+const LICENSE_FILE = "./licenses.json";
+
+function loadLicenses() {
+  try {
+    if (!fs.existsSync(LICENSE_FILE)) {
+      fs.writeFileSync(LICENSE_FILE, "{}");
+      return {};
+    }
+    const data = JSON.parse(fs.readFileSync(LICENSE_FILE, "utf8"));
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch (error) {
+    console.error("LICENSE ERROR:", error);
+    return {};
+  }
+}
+
+function saveLicenses(data) {
+  fs.writeFileSync(LICENSE_FILE, JSON.stringify(data, null, 2));
+}
+
+function getActiveLicense(number) {
+  const licenses = loadLicenses();
+  const item = licenses[String(number)];
+  if (!item || !item.expiresAt) return null;
+  const expiresAt = new Date(item.expiresAt);
+  if (Number.isNaN(expiresAt.getTime()) || expiresAt.getTime() <= Date.now()) {
+    delete licenses[String(number)];
+    saveLicenses(licenses);
+    return null;
+  }
+  return { ...item, expiresAt };
+}
+
+function formatRemaining(expiresAt) {
+  const ms = Math.max(0, expiresAt.getTime() - Date.now());
+  const days = Math.ceil(ms / 86400000);
+  return `${days} hari`;
+}
+
+const ORDERS_FILE = "./orders.json";
+const QRIS_FILE = "./assets/qris-vyxo-store.png";
+const PACKAGES = {
+  1: 3000,
+  1: 3000,
+  7: 10000,
+  30: 25000,
+  90: 60000
+};
+
+function loadOrders() {
+  try {
+    if (!fs.existsSync(ORDERS_FILE)) {
+      fs.writeFileSync(ORDERS_FILE, "{}");
+      return {};
+    }
+    const data = JSON.parse(fs.readFileSync(ORDERS_FILE, "utf8"));
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch (error) {
+    console.error("ORDERS ERROR:", error);
+    return {};
+  }
+}
+
+function saveOrders(data) {
+  fs.writeFileSync(ORDERS_FILE, JSON.stringify(data, null, 2));
+}
+
+function createOrderId() {
+  return "VYXO-" + Math.random().toString(36).slice(2, 8).toUpperCase();
+}
+
+function rupiah(value) {
+  return new Intl.NumberFormat("id-ID").format(value);
+}
+
+function activateLicense(number, days) {
+  const licenses = loadLicenses();
+  const current = licenses[number]?.expiresAt
+    ? new Date(licenses[number].expiresAt)
+    : new Date();
+  const base = current.getTime() > Date.now() ? current : new Date();
+  base.setDate(base.getDate() + days);
+  licenses[number] = {
+    expiresAt: base.toISOString(),
+    addedAt: new Date().toISOString()
+  };
+  saveLicenses(licenses);
+  return base;
+}
+
+let stopJpm = false;
+let stopSwgc = false;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function randomDelay() {
+  return Math.floor(Math.random() * 10001) + 10000;
+}
+
+function loadBlacklist() {
+  try {
+    if (!fs.existsSync(BLACKLIST_FILE)) {
+      fs.writeFileSync(BLACKLIST_FILE, "[]");
+      return [];
+    }
+
+    const data = JSON.parse(
+      fs.readFileSync(BLACKLIST_FILE, "utf8")
+    );
+
+    return Array.isArray(data) ? data : [];
+  } catch (error) {
+    console.error("BLACKLIST ERROR:", error);
+    return [];
+  }
+}
+
+function saveBlacklist(list) {
+  fs.writeFileSync(
+    BLACKLIST_FILE,
+    JSON.stringify(list, null, 2)
+  );
+}
+
+function question(text) {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+
+  return new Promise(resolve => {
+    rl.question(text, answer => {
+      rl.close();
+      resolve(answer);
+    });
+  });
+}
+
+async function startBot() {
+  const { state, saveCreds } =
+    await useMultiFileAuthState("./test-session");
+
+  const { version } =
+    await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    printQRInTerminal: false,
+    browser: ["Ubuntu", "Chrome", "20.0.04"]
+  });
+
+  if (!state.creds.registered) {
+    const phone = await question(
+      "Masukkan nomor WhatsApp tanpa +: "
+    );
+
+    await sleep(2000);
+
+    const code = await sock.requestPairingCode(
+      phone.replace(/[^0-9]/g, "")
+    );
+
+    console.log("\n==============================");
+    console.log("PAIRING CODE:", code);
+    console.log("==============================\n");
+  }
+
+  sock.ev.on("creds.update", saveCreds);
+
+  sock.ev.on(
+    "connection.update",
+    async ({ connection, lastDisconnect }) => {
+      if (connection === "open") {
+        console.log("");
+        console.log(`✅ ${BOT_NAME} BERHASIL TERSAMBUNG!`);
+        console.log(`👨‍💻 Developer: ${DEVELOPER}`);
+        console.log("");
+
+        try {
+          const ownerCheck = await sock.onWhatsApp(OWNER);
+          console.log("[OWNER CHECK]", JSON.stringify(ownerCheck, null, 2));
+        } catch (err) {
+          console.error("[OWNER CHECK ERROR]", err);
+        }
+      }
+
+      if (connection === "close") {
+        const statusCode =
+          lastDisconnect?.error?.output?.statusCode;
+
+        if (statusCode !== DisconnectReason.loggedOut) {
+          console.log("Menyambungkan ulang...");
+
+          console.log("Koneksi terputus. Restart proses bot diperlukan.");
+          process.exit(1);
+        } else {
+          console.log(
+            "Session logout. Login ulang diperlukan."
+          );
+        }
+      }
+    }
+  );
+
+  sock.ev.on("messages.update", (updates) => {
+    for (const update of updates) {
+      console.log(
+        "[DELIVERY]",
+        "jid=" + (update.key?.remoteJid || ""),
+        "id=" + (update.key?.id || ""),
+        "status=" + (update.update?.status ?? "unknown")
+      );
+    }
+  });
+
+  sock.ev.on("message-receipt.update", (updates) => {
+    console.log("[RECEIPT]", JSON.stringify(updates));
+  });
+
+  sock.ev.on("messages.upsert", async ({ messages }) => {
+    try {
+      const msg = messages[0];
+
+      if (!msg?.message) return;
+
+
+      const jid = msg.key.remoteJid || "";
+
+      console.log(
+        "[INCOMING JID]",
+        "remoteJid=" + (msg.key.remoteJid || ""),
+        "participant=" + (msg.key.participant || ""),
+        "fromMe=" + Boolean(msg.key.fromMe)
+      );
+
+      const text =
+        msg.message.conversation ||
+        msg.message.extendedTextMessage?.text ||
+        msg.message.imageMessage?.caption ||
+        "";
+
+      const sender =
+        msg.key.participant ||
+        msg.key.remoteJid ||
+        "";
+
+      const senderNumber =
+        sender.split("@")[0].split(":")[0];
+
+      // FOTO BUKTI PEMBAYARAN
+      if (msg.message.imageMessage && !text.startsWith(PREFIX)) {
+        const orders = loadOrders();
+        const pendingEntry = Object.entries(orders).find(
+          ([, o]) => o.number === senderNumber && o.status === "pending"
+        );
+
+        if (!pendingEntry) return;
+
+        const [orderId, order] = pendingEntry;
+
+        const proofBuffer = await downloadMediaMessage(
+          msg,
+          "buffer",
+          {},
+          {
+            reuploadRequest: sock.updateMediaMessage
+          }
+        );
+
+        const ownerJid = `72181673414879@lid`;
+
+        await sock.sendMessage(ownerJid, {
+          image: proofBuffer,
+          caption:
+            `💳 BUKTI PEMBAYARAN MASUK!\n\n` +
+            `🧾 ID: ${orderId}\n` +
+            `📱 Nomor: +${senderNumber}\n` +
+            `📦 Paket: ${order.days} hari\n` +
+            `💰 Harga: Rp${rupiah(order.price)}\n\n` +
+            `Untuk ACC:\n!acc ${orderId}`
+        });
+
+        console.log(`[BUKTI] Berhasil dikirim ke ${ownerJid} | Order ${orderId}`);
+
+        return sock.sendMessage(jid, {
+          text:
+            `✅ Bukti pembayaran berhasil dikirim ke owner.\n\n` +
+            `🧾 ID: ${orderId}\n` +
+            `⏳ Tunggu owner memeriksa pembayaranmu.`
+        });
+      }
+
+      if (!text.startsWith(PREFIX)) return;
+
+      const args = text.trim().split(/\s+/);
+      const command = args.shift().toLowerCase();
+
+      const ALLOWED_USERS = [OWNER, ...loadAllowlist()];
+      const activeLicense = getActiveLicense(senderNumber);
+
+      if (!msg.key.fromMe && !ALLOWED_USERS.includes(senderNumber) && !activeLicense && command !== "!buy") {
+        console.log(`[DITOLAK] Tidak punya akses/lisensi aktif: ${senderNumber}`);
+        return;
+      }
+
+      console.log(
+        `[COMMAND] ${command} | ${jid}`
+      );
+
+      if (command === "!menu") {
+        return sock.sendMessage(jid, {
+          text:
+            `╭━━━〔 🤖 ${BOT_NAME} 〕━━━╮\n\n` +
+            `👨‍💻 Developer: ${DEVELOPER}\n` +
+            `👑 Owner: +${OWNER}\n\n` +
+
+            `╭─〔 📢 BROADCAST 〕\n` +
+            `│ !jpm <pesan>\n` +
+            `│ Kirim ke semua grup\n│\n` +
+
+            `│ !swgc <teks>\n` +
+            `│ Story Grup ke semua grup\n│\n` +
+
+            `│ !stopjpm\n` +
+            `│ Hentikan JPM\n│\n` +
+
+            `│ !stopswgc\n` +
+            `│ Hentikan SWGC\n` +
+            `╰───────────────\n\n` +
+
+            `╭─〔 🚫 BLACKLIST 〕\n` +
+            `│ !blacklist\n` +
+            `│ Blacklist grup ini\n│\n` +
+
+            `│ !unblacklist\n` +
+            `│ Hapus dari blacklist\n│\n` +
+
+            `│ !listblacklist\n` +
+            `│ Lihat daftar blacklist\n` +
+            `╰───────────────\n\n` +
+
+            `╭─〔 📋 GRUP 〕\n` +
+            `│ !listgc\n` +
+            `│ Lihat semua grup\n` +
+            `╰───────────────\n\n` +
+            `╭─〔 🔐 AKSES OWNER 〕\n` +
+            `│ !addakses 628xxx\n` +
+            `│ !delakses 628xxx\n` +
+            `│ !listakses\n` +
+            `╰───────────────\n\n` +
+            `╭─〔 🔑 LISENSI 〕\n` +
+            `│ !addlisensi 628xxx 30\n` +
+            `│ !dellisensi 628xxx\n` +
+            `│ !listlisensi\n` +
+            `│ !cekakses\n` +
+            `╰───────────────\n\n` +
+
+            `⚡ Powered by ${DEVELOPER}`
+        });
+      }
+
+      if (command === "!addakses") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+        const number = (args[0] || "").replace(/[^0-9]/g, "");
+        if (!number) return sock.sendMessage(jid, { text: "❌ Contoh: !addakses 628123456789" });
+        const list = loadAllowlist();
+        if (!list.includes(number)) list.push(number);
+        saveAllowlist(list);
+        return sock.sendMessage(jid, { text: `✅ Akses diberikan ke +${number}` });
+      }
+
+      if (command === "!delakses") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+        const number = (args[0] || "").replace(/[^0-9]/g, "");
+        const list = loadAllowlist().filter(n => n !== number);
+        saveAllowlist(list);
+        return sock.sendMessage(jid, { text: `✅ Akses +${number} dihapus.` });
+      }
+
+      if (command === "!listakses") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+        const list = loadAllowlist();
+        const body = list.length ? list.map((n, i) => `${i + 1}. +${n}`).join("\\n") : "Belum ada user tambahan.";
+        return sock.sendMessage(jid, { text: `╭━━〔 🔐 DAFTAR AKSES 〕━━╮\\n\\n👑 Owner: +${OWNER}\\n\\n${body}` });
+      }
+
+      if (command === "!addlisensi") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+
+        const number = (args[0] || "").replace(/[^0-9]/g, "");
+        const days = Number.parseInt(args[1], 10);
+
+        if (!number || !Number.isInteger(days) || days <= 0) {
+          return sock.sendMessage(jid, {
+            text: "❌ Contoh: !addlisensi 628123456789 30"
+          });
+        }
+
+        const licenses = loadLicenses();
+        const current = licenses[number]?.expiresAt
+          ? new Date(licenses[number].expiresAt)
+          : new Date();
+
+        const base = current.getTime() > Date.now() ? current : new Date();
+        base.setDate(base.getDate() + days);
+
+        licenses[number] = {
+          expiresAt: base.toISOString(),
+          addedAt: new Date().toISOString()
+        };
+        saveLicenses(licenses);
+
+        return sock.sendMessage(jid, {
+          text:
+            `✅ LISENSI AKTIF\n\n` +
+            `📱 Nomor: +${number}\n` +
+            `⏳ Ditambah: ${days} hari\n` +
+            `📅 Berakhir: ${base.toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })}`
+        });
+      }
+
+      if (command === "!dellisensi") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+
+        const number = (args[0] || "").replace(/[^0-9]/g, "");
+        if (!number) {
+          return sock.sendMessage(jid, { text: "❌ Contoh: !dellisensi 628123456789" });
+        }
+
+        const licenses = loadLicenses();
+        const existed = Boolean(licenses[number]);
+        delete licenses[number];
+        saveLicenses(licenses);
+
+        return sock.sendMessage(jid, {
+          text: existed
+            ? `✅ Lisensi +${number} berhasil dihapus.`
+            : `ℹ️ Nomor +${number} tidak memiliki lisensi.`
+        });
+      }
+
+      if (command === "!listlisensi") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+
+        const licenses = loadLicenses();
+        const active = [];
+
+        for (const number of Object.keys(licenses)) {
+          const license = getActiveLicense(number);
+          if (license) {
+            active.push(
+              `${active.length + 1}. +${number}\n` +
+              `   ⏳ ${formatRemaining(license.expiresAt)}\n` +
+              `   📅 ${license.expiresAt.toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })}`
+            );
+          }
+        }
+
+        return sock.sendMessage(jid, {
+          text:
+            `╭━━〔 🔑 LISENSI AKTIF 〕━━╮\n\n` +
+            (active.length ? active.join("\n\n") : "Belum ada lisensi aktif.")
+        });
+      }
+
+      if (command === "!cekakses") {
+        if (msg.key.fromMe || senderNumber === OWNER) {
+          return sock.sendMessage(jid, {
+            text: "👑 Kamu adalah OWNER. Akses tidak memiliki batas waktu."
+          });
+        }
+
+        if (loadAllowlist().includes(senderNumber)) {
+          return sock.sendMessage(jid, {
+            text: "✅ Kamu memiliki akses permanen."
+          });
+        }
+
+        const license = getActiveLicense(senderNumber);
+        if (!license) {
+          return sock.sendMessage(jid, {
+            text: "❌ Kamu tidak memiliki lisensi aktif."
+          });
+        }
+
+        return sock.sendMessage(jid, {
+          text:
+            `╭━━〔 🔑 STATUS LISENSI 〕━━╮\n\n` +
+            `📱 Nomor: +${senderNumber}\n` +
+            `✅ Status: Aktif\n` +
+            `⏳ Sisa: ${formatRemaining(license.expiresAt)}\n` +
+            `📅 Berakhir: ${license.expiresAt.toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })}`
+        });
+      }
+
+      if (command === "!buy") {
+        const days = Number.parseInt(args[0], 10);
+        const price = PACKAGES[days];
+
+        if (!price) {
+          return sock.sendMessage(jid, {
+            text:
+              "╭━━〔 🛒 PAKET VYXO 〕━━╮\n\n" +
+              "📦 1 hari   — Rp3.000\n" +
+              "📦 7 hari  — Rp10.000\n" +
+              "📦 30 hari — Rp25.000\n" +
+              "📦 90 hari — Rp60.000\n\n" +
+              "Contoh: !buy 30"
+          });
+        }
+
+        const orders = loadOrders();
+
+        const existingPending = Object.entries(orders).find(
+          ([, o]) => o.number === senderNumber && o.status === "pending"
+        );
+
+        if (existingPending) {
+          const [existingId, existingOrder] = existingPending;
+          return sock.sendMessage(jid, {
+            text:
+              `⚠️ Kamu masih punya pesanan pending.\n\n` +
+              `🧾 ID: ${existingId}\n` +
+              `📦 Paket: ${existingOrder.days} hari\n` +
+              `💰 Harga: Rp${rupiah(existingOrder.price)}\n\n` +
+              `Selesaikan pembayaran atau tunggu owner memproses pesanan.`
+          });
+        }
+
+        let orderId = createOrderId();
+        while (orders[orderId]) orderId = createOrderId();
+
+        orders[orderId] = {
+          number: senderNumber,
+          days,
+          price,
+          status: "pending",
+          createdAt: new Date().toISOString()
+        };
+        saveOrders(orders);
+
+        await sock.sendMessage(`72181673414879@lid`, {
+          text:
+            `🔔 PESANAN BARU MASUK!\n\n` +
+            `🧾 ID: ${orderId}\n` +
+            `📱 Nomor: +${senderNumber}\n` +
+            `📦 Paket: ${days} hari\n` +
+            `💰 Harga: Rp${rupiah(price)}\n\n` +
+            `Untuk ACC:\n!acc ${orderId}`
+        });
+
+        return sock.sendMessage(jid, {
+          image: fs.readFileSync(QRIS_FILE),
+          caption:
+            `╭━━〔 💳 PEMBAYARAN VYXO 〕━━╮\n\n` +
+            `🧾 ID: ${orderId}\n` +
+            `📱 Nomor: +${senderNumber}\n` +
+            `📦 Paket: ${days} hari\n` +
+            `💰 Harga: Rp${rupiah(price)}\n\n` +
+            `Scan QRIS di atas, lalu kirim bukti pembayaran ke owner.\n` +
+            `Setelah dicek, owner akan mengaktifkan lisensi.\n\n` +
+            `🤖 BOT VYXO`
+        });
+      }
+
+      if (command === "!pesanan") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+
+        const orders = loadOrders();
+        const pending = Object.entries(orders).filter(([, o]) => o.status === "pending");
+        const body = pending.length
+          ? pending.map(([id, o], i) =>
+              `${i + 1}. ${id}\n📱 +${o.number}\n📦 ${o.days} hari | 💰 Rp${rupiah(o.price)}`
+            ).join("\n\n")
+          : "Tidak ada pesanan pending.";
+
+        return sock.sendMessage(jid, {
+          text: `╭━━〔 📋 PESANAN PENDING 〕━━╮\n\n${body}`
+        });
+      }
+
+      if (command === "!acc") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+
+        const orderId = (args[0] || "").toUpperCase();
+        const orders = loadOrders();
+        const order = orders[orderId];
+
+        if (!order || order.status !== "pending") {
+          return sock.sendMessage(jid, { text: "❌ Pesanan pending tidak ditemukan." });
+        }
+
+        const expiresAt = activateLicense(order.number, order.days);
+        order.status = "approved";
+        order.approvedAt = new Date().toISOString();
+        orders[orderId] = order;
+        saveOrders(orders);
+
+        await sock.sendMessage(`${order.number}@s.whatsapp.net`, {
+          text:
+            `╭━━〔 ✅ PEMBAYARAN DISETUJUI 〕━━╮\n\n` +
+            `🧾 ID: ${orderId}\n` +
+            `📦 Lisensi: ${order.days} hari\n` +
+            `💰 Harga: Rp${rupiah(order.price)}\n` +
+            `📅 Aktif sampai: ${expiresAt.toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })}\n\n` +
+            `🤖 BOT VYXO`
+        });
+
+        return sock.sendMessage(jid, {
+          text: `✅ ${orderId} disetujui. Lisensi +${order.number} aktif ${order.days} hari.`
+        });
+      }
+
+      if (command === "!tolak") {
+        if (!msg.key.fromMe && senderNumber !== OWNER) {
+          return sock.sendMessage(jid, { text: "❌ Khusus owner." });
+        }
+
+        const orderId = (args[0] || "").toUpperCase();
+        const orders = loadOrders();
+        const order = orders[orderId];
+
+        if (!order || order.status !== "pending") {
+          return sock.sendMessage(jid, { text: "❌ Pesanan pending tidak ditemukan." });
+        }
+
+        order.status = "rejected";
+        order.rejectedAt = new Date().toISOString();
+        orders[orderId] = order;
+        saveOrders(orders);
+
+        await sock.sendMessage(`${order.number}@s.whatsapp.net`, {
+          text: `❌ Pesanan ${orderId} ditolak. Hubungi owner jika merasa sudah membayar.`
+        });
+
+        return sock.sendMessage(jid, { text: `✅ ${orderId} berhasil ditolak.` });
+      }
+
+      if (command === "!blacklist") {
+        if (!jid.endsWith("@g.us")) {
+          return sock.sendMessage(jid, {
+            text:
+              "❌ Jalankan !blacklist di dalam grup yang ingin diblacklist."
+          });
+        }
+
+        const blacklist = loadBlacklist();
+
+        if (blacklist.includes(jid)) {
+          return sock.sendMessage(jid, {
+            text:
+              "⚠️ Grup ini sudah masuk blacklist."
+          });
+        }
+
+        blacklist.push(jid);
+        saveBlacklist(blacklist);
+
+        return sock.sendMessage(jid, {
+          text:
+            `🚫 GRUP DIBLACKLIST\n\n` +
+            `Grup ini tidak akan menerima JPM atau SWGC.\n\n` +
+            `📊 Total blacklist: ${blacklist.length}\n` +
+            `👨‍💻 Developer: ${DEVELOPER}`
+        });
+      }
+
+      if (command === "!unblacklist") {
+        if (!jid.endsWith("@g.us")) {
+          return sock.sendMessage(jid, {
+            text:
+              "❌ Jalankan !unblacklist di dalam grup."
+          });
+        }
+
+        let blacklist = loadBlacklist();
+
+        if (!blacklist.includes(jid)) {
+          return sock.sendMessage(jid, {
+            text:
+              "⚠️ Grup ini tidak ada di blacklist."
+          });
+        }
+
+        blacklist =
+          blacklist.filter(id => id !== jid);
+
+        saveBlacklist(blacklist);
+
+        return sock.sendMessage(jid, {
+          text:
+            `✅ BLACKLIST DIHAPUS\n\n` +
+            `Grup ini kembali dapat menerima JPM dan SWGC.\n\n` +
+            `📊 Sisa blacklist: ${blacklist.length}`
+        });
+      }
+
+      if (command === "!listblacklist") {
+        const blacklist = loadBlacklist();
+
+        if (!blacklist.length) {
+          return sock.sendMessage(jid, {
+            text: "✅ Belum ada grup yang diblacklist."
+          });
+        }
+
+        const groups =
+          await sock.groupFetchAllParticipating();
+
+        let result =
+          `╭━━〔 🚫 BLACKLIST 〕━━╮\n\n`;
+
+        blacklist.forEach((groupId, index) => {
+          const name =
+            groups[groupId]?.subject ||
+            "Grup tidak ditemukan";
+
+          result += `${index + 1}. ${name}\n`;
+        });
+
+        result +=
+          `\n📊 Total: ${blacklist.length} grup\n` +
+          `👨‍💻 Developer: ${DEVELOPER}`;
+
+        return sock.sendMessage(jid, {
+          text: result
+        });
+      }
+
+      if (command === "!listgc") {
+        const groups =
+          await sock.groupFetchAllParticipating();
+
+        const list = Object.values(groups);
+        const blacklist = loadBlacklist();
+
+        if (!list.length) {
+          return sock.sendMessage(jid, {
+            text:
+              "Bot belum bergabung ke grup mana pun."
+          });
+        }
+
+        let result =
+          `╭━━〔 📋 DAFTAR GRUP 〕━━╮\n\n`;
+
+        list.forEach((group, index) => {
+          const status =
+            blacklist.includes(group.id)
+              ? "🚫 BLACKLIST"
+              : "✅ AKTIF";
+
+          result +=
+            `${index + 1}. ${group.subject}\n` +
+            `${status}\n\n`;
+        });
+
+        result +=
+          `📊 Total: ${list.length} grup\n` +
+          `👨‍💻 Developer: ${DEVELOPER}`;
+
+        return sock.sendMessage(jid, {
+          text: result
+        });
+      }
+
+      if (command === "!jpm") {
+        const content = args.join(" ").trim();
+        const imageMessage = msg.message.imageMessage;
+        const isImage = !!imageMessage;
+
+        if (!content) {
+          return sock.sendMessage(jid, {
+            text:
+              "❌ Contoh:\n!jpm Promo terbaru dari VYXO!"
+          });
+        }
+
+        const groups =
+          await sock.groupFetchAllParticipating();
+
+        const blacklist = loadBlacklist();
+
+        const targets =
+          Object.keys(groups).filter(
+            groupId => !blacklist.includes(groupId)
+          );
+
+        if (!targets.length) {
+          return sock.sendMessage(jid, {
+            text:
+              "❌ Tidak ada grup aktif untuk JPM."
+          });
+        }
+
+        stopJpm = false;
+
+        await sock.sendMessage(jid, {
+          text:
+            `🚀 JPM DIMULAI\n\n` +
+            `📢 Target: ${targets.length} grup\n` +
+            `🚫 Blacklist: ${blacklist.length} grup\n` +
+            `⏳ Delay: acak 10–20 detik\n\n` +
+            `Ketik !stopjpm untuk menghentikan.`
+        });
+
+        let success = 0;
+        let failed = 0;
+
+        for (const groupId of targets) {
+          if (stopJpm) break;
+
+          try {
+            await sock.sendMessage(groupId, {
+              text: content
+            });
+
+            success++;
+
+            console.log(
+              `[JPM BERHASIL] ${groups[groupId]?.subject}`
+            );
+          } catch (error) {
+            failed++;
+
+            console.log(
+              `[JPM GAGAL] ${groups[groupId]?.subject}`
+            );
+          }
+
+          if (!stopJpm) {
+            const delay = randomDelay();
+
+            console.log(
+              `[DELAY JPM] ${Math.round(delay / 1000)} detik`
+            );
+
+            await sleep(delay);
+          }
+        }
+
+        return sock.sendMessage(jid, {
+          text:
+            `╭━━〔 ✅ JPM SELESAI 〕━━╮\n\n` +
+            `✅ Berhasil: ${success}\n` +
+            `❌ Gagal: ${failed}\n` +
+            `🛑 Dihentikan: ${stopJpm ? "Ya" : "Tidak"}\n\n` +
+            `🤖 ${BOT_NAME}\n` +
+            `👨‍💻 Developer: ${DEVELOPER}`
+        });
+      }
+
+      if (command === "!stopjpm") {
+        stopJpm = true;
+
+        return sock.sendMessage(jid, {
+          text:
+            `🛑 JPM DIHENTIKAN\n\n` +
+            `Proses JPM akan berhenti setelah proses yang sedang berjalan selesai.`
+        });
+      }
+
+      if (command === "!swgc") {
+        const rawMessage =
+          msg.message?.ephemeralMessage?.message ||
+          msg.message?.viewOnceMessage?.message ||
+          msg.message?.viewOnceMessageV2?.message ||
+          msg.message;
+
+        const imageMessage = rawMessage?.imageMessage;
+        const caption = imageMessage?.caption || "";
+        const content = args.join(" ").trim() || caption.replace(/^!swgc\s*/i, "").trim();
+
+        if (!content && !imageMessage) {
+          return sock.sendMessage(jid, {
+            text:
+              "❌ Contoh teks:\n" +
+              "!swgc Promo terbaru BOT VYXO!\n\n" +
+              "Atau kirim foto dengan caption:\n" +
+              "!swgc Teks promosi kamu"
+          });
+        }
+
+        const groups = await sock.groupFetchAllParticipating();
+        const blacklist = loadBlacklist();
+
+        const targets = Object.keys(groups).filter(
+          groupId => !blacklist.includes(groupId)
+        );
+
+        if (!targets.length) {
+          return sock.sendMessage(jid, {
+            text: "❌ Tidak ada grup aktif untuk SWGC."
+          });
+        }
+
+        stopSwgc = false;
+
+        await sock.sendMessage(jid, {
+          text:
+            `🚀 SWGC DIMULAI\n\n` +
+            `📢 Target: ${targets.length} grup\n` +
+            `🚫 Blacklist: ${blacklist.length} grup\n` +
+            `🖼️ Media: ${imageMessage ? "Foto" : "Teks"}\n` +
+            `⏳ Delay: acak 10–20 detik\n\n` +
+            `Ketik !stopswgc untuk menghentikan.`
+        });
+
+        let success = 0;
+        let failed = 0;
+
+        for (const groupId of targets) {
+          if (stopSwgc) break;
+
+          try {
+            let messageContent;
+
+            if (imageMessage) {
+              console.log("[SWGC FOTO] Download media dimulai...");
+
+              const imageBuffer = await downloadMediaMessage(
+                {
+                  key: msg.key,
+                  message: rawMessage
+                },
+                "buffer",
+                {},
+                {
+                  reuploadRequest: sock.updateMediaMessage
+                }
+              );
+
+              if (!imageBuffer || !imageBuffer.length) {
+                throw new Error("Buffer foto kosong");
+              }
+
+              console.log(
+                `[SWGC FOTO] Berhasil download ${imageBuffer.length} bytes`
+              );
+
+              console.log(`[SWGC FOTO] Mulai upload ${imageBuffer.length} bytes`);
+
+              const mediaUrl = await UploadMedia(
+                imageBuffer,
+                "swgc-image.jpg",
+                "image"
+              );
+
+              if (!mediaUrl) {
+                throw new Error("UploadMedia gagal mendapatkan URL foto");
+              }
+
+              console.log(`[SWGC FOTO] URL berhasil: ${mediaUrl}`);
+
+              const generatedMedia = await generateWAMessageContent(
+                {
+                  image: { url: mediaUrl },
+                  caption: content || caption || ""
+                },
+                {
+                  upload: sock.waUploadToServer
+                }
+              );
+
+              if (!generatedMedia?.imageMessage) {
+                throw new Error(
+                  "generateWAMessageContent tidak menghasilkan imageMessage"
+                );
+              }
+
+              messageContent = {
+                imageMessage: generatedMedia.imageMessage
+              };
+
+              console.log(
+                "[SWGC FOTO] imageMessage protobuf berhasil dibuat"
+              );
+            } else {
+              messageContent = {
+                text: content
+              };
+            }
+
+            const inside = messageContent?.imageMessage
+              ? messageContent
+              : await generateWAMessageContent(
+                  messageContent,
+                  {
+                    upload: sock.waUploadToServer,
+                    logger: sock.logger
+                  }
+                );
+
+            const messageSecret = crypto.randomBytes(32);
+
+            const generated = generateWAMessageFromContent(
+              groupId,
+              {
+                messageContextInfo: {
+                  messageSecret
+                },
+                groupStatusMessageV2: {
+                  message: {
+                    ...inside,
+                    messageContextInfo: {
+                      messageSecret
+                    }
+                  }
+                }
+              },
+              {
+                userJid: sock.user.id
+              }
+            );
+
+            await sock.relayMessage(
+              groupId,
+              generated.message,
+              {
+                messageId: generated.key.id
+              }
+            );
+
+            success++;
+
+            console.log(
+              `[SWGC BERHASIL] ${groups[groupId]?.subject || groupId}`
+            );
+          } catch (error) {
+            failed++;
+
+            console.error(
+              `[SWGC GAGAL] ${groups[groupId]?.subject || groupId}`,
+              error?.message || error
+            );
+          }
+
+          if (!stopSwgc) {
+            const delay = randomDelay();
+
+            console.log(
+              `[DELAY SWGC] ${Math.round(delay / 1000)} detik`
+            );
+
+            await sleep(delay);
+          }
+        }
+
+        return sock.sendMessage(jid, {
+          text:
+            `╭━━〔 📱 SWGC SELESAI 〕━━╮\n\n` +
+            `✅ Berhasil: ${success}\n` +
+            `❌ Gagal: ${failed}\n` +
+            `🛑 Dihentikan: ${stopSwgc ? "Ya" : "Tidak"}\n\n` +
+            `🤖 ${BOT_NAME}\n` +
+            `👨‍💻 Developer: ${DEVELOPER}`
+        });
+      }
+
+      if (command === "!stopswgc") {
+        stopSwgc = true;
+
+        return sock.sendMessage(jid, {
+          text:
+            `🛑 SWGC DIHENTIKAN\n\n` +
+            `Proses akan berhenti setelah proses yang sedang berjalan selesai.`
+        });
+      }
+
+    } catch (error) {
+      console.error("ERROR:", error);
+    }
+  });
+}
+
+startBot().catch(console.error);

@@ -1,0 +1,36 @@
+{
+  "VYXO-1GXKEY": {
+    "number": "228806463893602",
+    "days": 1,
+    "price": 3000,
+    "status": "approved",
+    "createdAt": "2026-07-13T21:42:15.611Z",
+    "approvedAt": "2026-07-13T21:43:40.459Z"
+  },
+  "VYXO-4A7OUZ": {
+    "number": "228806463893602",
+    "days": 1,
+    "price": 3000,
+    "status": "approved",
+    "createdAt": "2026-07-14T07:57:33.161Z",
+    "approvedAt": "2026-07-14T08:51:03.436Z"
+  },
+  "VYXO-84551V": {
+    "number": "228806463893602",
+    "buyerJid": "228806463893602@lid",
+    "days": 30,
+    "price": 25000,
+    "status": "approved",
+    "createdAt": "2026-07-14T08:51:55.362Z",
+    "approvedAt": "2026-07-14T08:56:47.612Z"
+  },
+  "VYXO-2QLUR8": {
+    "number": "228806463893602",
+    "buyerJid": "228806463893602@lid",
+    "days": 7,
+    "price": 10000,
+    "status": "approved",
+    "createdAt": "2026-07-14T08:57:27.766Z",
+    "approvedAt": "2026-07-14T08:58:43.989Z"
+  }
+}
